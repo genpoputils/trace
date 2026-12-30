@@ -1,4 +1,3 @@
-import { browserPath as path } from '../utils/browser-path';
 import {
   FileRecord,
   ProjectAnalysis,
@@ -7,6 +6,7 @@ import {
   AnalysisWarning,
 } from '../types/trace';
 import { TypeScriptAdapter, FileAnalysisOutput } from './typescript-adapter';
+import { SymbolResolver } from './symbol-resolver';
 import { EcosystemRegistry } from '../dependencies/registry';
 
 export type AnalyzerProgressCallback = (
@@ -168,7 +168,7 @@ export class CodebaseAnalyzer {
       });
 
       const resolvedRelationships: TraceRelationship[] = [];
-      let unresolvedCount = 0;
+      const resolver = new SymbolResolver(files, fileOutputs, allEntities, entitiesByName, registerEntity);
       let relIndex = 0;
 
       for (const rel of allRelationships) {
@@ -185,81 +185,8 @@ export class CodebaseAnalyzer {
           }
         }
 
-        if (rel.targetId.startsWith('__import__:')) {
-          const parts = rel.targetId.split(':');
-          const sourceModule = parts[1];
-          const symbolName = parts.slice(2).join(':');
-
-          const sourceEntity = allEntities[rel.sourceId];
-          const sourceFilePath = sourceEntity ? sourceEntity.filePath : '';
-
-          const resolvedTargetId = this.resolveCrossModuleSymbol(
-            sourceFilePath,
-            sourceModule,
-            symbolName,
-            files,
-            fileOutputs
-          );
-
-          if (resolvedTargetId && allEntities[resolvedTargetId]) {
-            resolvedRelationships.push({
-              ...rel,
-              targetId: resolvedTargetId,
-              confidence: 'statically_resolved',
-              notes: `Statically linked call to ${allEntities[resolvedTargetId].name} in ${allEntities[resolvedTargetId].filePath}`,
-            });
-          } else {
-            if (!sourceModule.startsWith('.')) {
-              const extId = `external#${sourceModule}#${symbolName}`;
-              if (!allEntities[extId]) {
-                const extEntity: TraceEntity = {
-                  id: extId,
-                  name: `${sourceModule}.${symbolName}`,
-                  kind: 'external_api',
-                  filePath: `node_modules/${sourceModule}`,
-                  location: { filePath: sourceModule, startLine: 1, endLine: 1, startColumn: 1, endColumn: 1 },
-                  isExported: true,
-                  metadata: { package: sourceModule },
-                };
-                registerEntity(extEntity);
-              }
-              resolvedRelationships.push({
-                ...rel,
-                targetId: extId,
-                confidence: 'inferred',
-                notes: `Call to external package ${sourceModule}`,
-              });
-            } else {
-              unresolvedCount++;
-              resolvedRelationships.push({
-                ...rel,
-                confidence: 'dynamic_unresolved',
-                notes: `Could not statically link export '${symbolName}' in module '${sourceModule}'`,
-              });
-            }
-          }
-        } else if (rel.targetId.startsWith('__inferred__:')) {
-          const symbolExpr = rel.targetId.replace('__inferred__:', '');
-          const matches = entitiesByName.get(symbolExpr);
-          const matched = matches && matches.length > 0 ? matches[0] : undefined;
-          if (matched) {
-            resolvedRelationships.push({
-              ...rel,
-              targetId: matched.id,
-              confidence: 'inferred',
-              notes: `Inferred call matching symbol ${symbolExpr}`,
-            });
-          } else {
-            unresolvedCount++;
-            resolvedRelationships.push({
-              ...rel,
-              confidence: 'dynamic_unresolved',
-              notes: `Unresolved call: ${symbolExpr}`,
-            });
-          }
-        } else {
-          resolvedRelationships.push(rel);
-        }
+        const linked = resolver.link(rel);
+        if (linked) resolvedRelationships.push(linked);
       }
 
       // Phase 3: Route-to-Handler Linkage
@@ -354,7 +281,7 @@ export class CodebaseAnalyzer {
           languages: Array.from(languagesSet),
           totalSymbols: Object.keys(allEntities).length,
           totalRelationships: uniqueResolvedRelationships.length,
-          unresolvedCalls: unresolvedCount,
+          unresolvedCalls: resolver.unresolvedCount,
           routesCount,
           dbQueriesCount,
           mostConnected,
@@ -495,7 +422,7 @@ export class CodebaseAnalyzer {
     });
 
     const resolvedRelationships: TraceRelationship[] = [];
-    let unresolvedCount = 0;
+    const resolver = new SymbolResolver(files, fileOutputs, allEntities, entitiesByName, registerEntity);
     let relIndex = 0;
 
     for (const rel of allRelationships) {
@@ -509,81 +436,8 @@ export class CodebaseAnalyzer {
         });
       }
 
-      if (rel.targetId.startsWith('__import__:')) {
-        const parts = rel.targetId.split(':');
-        const sourceModule = parts[1];
-        const symbolName = parts.slice(2).join(':');
-
-        const sourceEntity = allEntities[rel.sourceId];
-        const sourceFilePath = sourceEntity ? sourceEntity.filePath : '';
-
-        const resolvedTargetId = this.resolveCrossModuleSymbol(
-          sourceFilePath,
-          sourceModule,
-          symbolName,
-          files,
-          fileOutputs
-        );
-
-        if (resolvedTargetId && allEntities[resolvedTargetId]) {
-          resolvedRelationships.push({
-            ...rel,
-            targetId: resolvedTargetId,
-            confidence: 'statically_resolved',
-            notes: `Statically linked call to ${allEntities[resolvedTargetId].name} in ${allEntities[resolvedTargetId].filePath}`,
-          });
-        } else {
-          if (!sourceModule.startsWith('.')) {
-            const extId = `external#${sourceModule}#${symbolName}`;
-            if (!allEntities[extId]) {
-              const extEntity: TraceEntity = {
-                id: extId,
-                name: `${sourceModule}.${symbolName}`,
-                kind: 'external_api',
-                filePath: `node_modules/${sourceModule}`,
-                location: { filePath: sourceModule, startLine: 1, endLine: 1, startColumn: 1, endColumn: 1 },
-                isExported: true,
-                metadata: { package: sourceModule },
-              };
-              registerEntity(extEntity);
-            }
-            resolvedRelationships.push({
-              ...rel,
-              targetId: extId,
-              confidence: 'inferred',
-              notes: `Call to external package ${sourceModule}`,
-            });
-          } else {
-            unresolvedCount++;
-            resolvedRelationships.push({
-              ...rel,
-              confidence: 'dynamic_unresolved',
-              notes: `Could not statically link export '${symbolName}' in module '${sourceModule}'`,
-            });
-          }
-        }
-      } else if (rel.targetId.startsWith('__inferred__:')) {
-        const symbolExpr = rel.targetId.replace('__inferred__:', '');
-        const matches = entitiesByName.get(symbolExpr);
-        const matched = matches && matches.length > 0 ? matches[0] : undefined;
-        if (matched) {
-          resolvedRelationships.push({
-            ...rel,
-            targetId: matched.id,
-            confidence: 'inferred',
-            notes: `Inferred call matching symbol ${symbolExpr}`,
-          });
-        } else {
-          unresolvedCount++;
-          resolvedRelationships.push({
-            ...rel,
-            confidence: 'dynamic_unresolved',
-            notes: `Unresolved call: ${symbolExpr}`,
-          });
-        }
-      } else {
-        resolvedRelationships.push(rel);
-      }
+      const linked = resolver.link(rel);
+      if (linked) resolvedRelationships.push(linked);
     }
 
     this.linkRouteHandlers(resolvedRelationships, allEntities);
@@ -663,7 +517,7 @@ export class CodebaseAnalyzer {
         languages: Array.from(languagesSet),
         totalSymbols: Object.keys(allEntities).length,
         totalRelationships: uniqueResolvedRelationships.length,
-        unresolvedCalls: unresolvedCount,
+        unresolvedCalls: resolver.unresolvedCount,
         routesCount,
         dbQueriesCount,
         mostConnected,
@@ -767,7 +621,9 @@ export class CodebaseAnalyzer {
         const routeCalls = callsBySourceId.get(entity.id) || [];
         const seenTargets = new Set<string>();
         for (const call of routeCalls) {
-          if (allEntities[call.targetId] && !seenTargets.has(call.targetId)) {
+          const target = allEntities[call.targetId];
+          // Shared objects and classes used by an inline handler are not handlers themselves
+          if (target && target.kind !== 'variable' && target.kind !== 'class' && !seenTargets.has(call.targetId)) {
             seenTargets.add(call.targetId);
             resolvedRelationships.push({
               id: `${entity.id}->routes_to->${call.targetId}`,
@@ -782,65 +638,5 @@ export class CodebaseAnalyzer {
         }
       }
     }
-  }
-
-  /**
-   * Resolve an import specifier to a concrete target entity in the target file
-   */
-  private resolveCrossModuleSymbol(
-    sourceFilePath: string,
-    moduleSpecifier: string,
-    symbolName: string,
-    files: Record<string, FileRecord>,
-    fileOutputs: Record<string, FileAnalysisOutput>
-  ): string | null {
-    if (!moduleSpecifier.startsWith('.')) {
-      return null;
-    }
-
-    // Resolve relative path
-    const dir = path.dirname(sourceFilePath);
-    const resolvedBase = path.normalize(path.join(dir, moduleSpecifier)).replace(/\\/g, '/');
-
-    // Candidate file extensions
-    const candidates = [
-      resolvedBase,
-      `${resolvedBase}.ts`,
-      `${resolvedBase}.tsx`,
-      `${resolvedBase}.js`,
-      `${resolvedBase}.jsx`,
-      `${resolvedBase}/index.ts`,
-      `${resolvedBase}/index.tsx`,
-      `${resolvedBase}/index.js`,
-    ];
-
-    let targetFile: string | null = null;
-    for (const c of candidates) {
-      if (files[c]) {
-        targetFile = c;
-        break;
-      }
-    }
-
-    if (!targetFile) return null;
-
-    const output = fileOutputs[targetFile];
-    if (!output) return null;
-
-    // If symbolName has a dot e.g. "orderService.createOrder"
-    const isMethod = symbolName.includes('.');
-    const cleanSymbolName = isMethod ? symbolName.split('.').pop()! : symbolName;
-
-    // Search among entities in the target file
-    for (const entity of output.entities) {
-      if (entity.name === symbolName || entity.name === cleanSymbolName) {
-        return entity.id;
-      }
-      if (symbolName === 'default' && entity.isExported) {
-        return entity.id;
-      }
-    }
-
-    return null;
   }
 }

@@ -16,6 +16,33 @@ export interface FileAnalysisOutput {
   exports: FileExport[];
   warnings: AnalysisWarning[];
   unresolvedCalls: { name: string; location: SourceLocation; reason: string }[];
+  /** Top-level names in this file: what each one declares or imports. */
+  moduleScope: Map<string, SymbolRoot>;
+  /** Variable entity ID -> class of the instance it holds. */
+  instanceTypes: Map<string, SymbolRoot>;
+  /** Class entity ID -> class it extends. */
+  baseClasses: Map<string, SymbolRoot>;
+  /** Method entity ID -> owning class and bare method name. */
+  classMembers: Map<string, { classId: string; name: string }>;
+  /** What each relationship points at, resolved across files by SymbolResolver. */
+  symbolRefs: Map<TraceRelationship, SymbolRef>;
+}
+
+export type SymbolRoot =
+  | { kind: 'entity'; entityId: string }
+  | { kind: 'import'; sourceModule: string; importedName: string };
+
+export interface SymbolRef {
+  root: SymbolRoot;
+  /** Property accessed on the root, e.g. `createOrder` in `orderService.createOrder()`. */
+  member?: string;
+  /** Name as written at the use site. */
+  label: string;
+  /**
+   * call: invocation; jsx: rendered element; self: `this.x()` or `super.x()`;
+   * reference: function passed around as a value, kept only when it resolves exactly.
+   */
+  mode: 'call' | 'jsx' | 'self' | 'reference';
 }
 
 export interface FileImport {
@@ -25,18 +52,32 @@ export interface FileImport {
 }
 
 export interface FileExport {
+  /** '*' for `export * from` */
   exportedName: string;
   localName: string;
   isDefault: boolean;
   location: SourceLocation;
+  /** Set for re-exports: the module that provides `localName`. */
+  sourceModule?: string;
+  /** Set for `export default new Service()`. */
+  instanceOf?: SymbolRoot;
 }
 
-export interface LocalSymbolRef {
-  name: string;
-  kind: EntityKind;
-  entityId: string;
-  isExported: boolean;
+/** A name declared in some lexical scope. */
+interface Declaration {
+  root?: SymbolRoot;
+  entity?: TraceEntity;
+  isModuleLevel: boolean;
+  type?: ts.TypeNode;
+  initializer?: ts.Expression;
 }
+
+/** Runtime globals: calls on them are never missing project links. */
+const GLOBAL_OBJECTS = new Set([
+  'console', 'Math', 'JSON', 'Object', 'Array', 'String', 'Number', 'Boolean', 'Promise', 'Date',
+  'Symbol', 'Reflect', 'Intl', 'BigInt', 'RegExp', 'Error', 'Buffer', 'URL', 'process', 'window',
+  'document', 'navigator', 'localStorage', 'sessionStorage', 'performance', 'crypto', 'globalThis',
+]);
 
 /**
  * TypeScript and JavaScript AST Analysis Adapter using TypeScript Compiler API
@@ -72,9 +113,30 @@ export class TypeScriptAdapter {
     const exports: FileExport[] = [];
     const warnings: AnalysisWarning[] = [];
     const unresolvedCalls: { name: string; location: SourceLocation; reason: string }[] = [];
-    const localSymbols = new Map<string, LocalSymbolRef>();
-    const importsByLocalName = new Map<string, { sourceModule: string; importedName: string }>();
     const nodeToEntity = new WeakMap<ts.Node, TraceEntity>();
+    // Plain variables are kept apart from nodeToEntity: they are not callers
+    const variableEntities = new Map<ts.Node, TraceEntity>();
+    const symbolRefs: FileAnalysisOutput['symbolRefs'] = new Map();
+    const classMembers: FileAnalysisOutput['classMembers'] = new Map();
+    const baseClassNodes: { classId: string; expression: ts.Expression }[] = [];
+    const defaultInstances: { exported: FileExport; expression: ts.NewExpression }[] = [];
+    const scopes = new Map<ts.Node, Map<string, Declaration>>();
+
+    const declare = (scope: ts.Node, name: string, declaration: Omit<Declaration, 'isModuleLevel'>) => {
+      let names = scopes.get(scope);
+      if (!names) scopes.set(scope, (names = new Map()));
+      names.set(name, { ...declaration, isModuleLevel: scope === sourceFile });
+    };
+
+    const entityRoot = (entity: TraceEntity): SymbolRoot => ({ kind: 'entity', entityId: entity.id });
+
+    const lookup = (name: string, from: ts.Node): Declaration | undefined => {
+      for (let node: ts.Node | undefined = from; node; node = node.parent) {
+        const found = scopes.get(node)?.get(name);
+        if (found) return found;
+      }
+      return undefined;
+    };
 
     const lines = content.split('\n');
 
@@ -239,6 +301,47 @@ export class TypeScriptAdapter {
 
     // Pass 1: Collect Imports, Exports, and Declarations
     const visitDeclarations = (node: ts.Node) => {
+      // Identifiers, literals and tokens are most of the tree and never declare or call anything
+      if (node.kind < ts.SyntaxKind.FirstNode) return;
+
+      // Every variable and parameter is declared, even without an entity, so that it
+      // shadows same-named symbols from outer scopes
+      if (ts.isVariableDeclaration(node) || ts.isParameter(node)) {
+        const scope = ts.isParameter(node) ? node.parent : enclosingScope(node);
+        if (ts.isIdentifier(node.name)) {
+          const entity = variableEntities.get(node) || (node.initializer && nodeToEntity.get(unwrapWrappedFunction(node.initializer)));
+          declare(scope, node.name.text, {
+            root: entity && entityRoot(entity),
+            entity,
+            type: node.type,
+            initializer: node.initializer,
+          });
+        } else {
+          for (const name of bindingNames(node.name)) declare(scope, name, {});
+        }
+      }
+
+      // export default foo; / export default memo(Foo); / export default new Service();
+      if (ts.isExportAssignment(node) && !node.isExportEquals) {
+        const value = unwrapExpression(node.expression);
+        const exported: FileExport = {
+          exportedName: 'default',
+          localName: '',
+          isDefault: true,
+          location: getLocation(node),
+        };
+        if (ts.isNewExpression(value)) {
+          defaultInstances.push({ exported, expression: value });
+          exports.push(exported);
+        } else {
+          let inner: ts.Expression = value;
+          while (ts.isCallExpression(inner) && inner.arguments.length > 0) {
+            inner = unwrapExpression(inner.arguments[0]);
+          }
+          if (ts.isIdentifier(inner)) exports.push({ ...exported, localName: inner.text });
+        }
+      }
+
       // Import declarations
       if (ts.isImportDeclaration(node)) {
         const moduleSpecifier = node.moduleSpecifier;
@@ -258,7 +361,7 @@ export class TypeScriptAdapter {
                 isDefault: true,
                 isNamespace: false,
               });
-              importsByLocalName.set(localName, { sourceModule, importedName: 'default' });
+              declare(sourceFile, localName, { root: { kind: 'import', sourceModule, importedName: 'default' } });
             }
             if (importClause.namedBindings) {
               if (ts.isNamespaceImport(importClause.namedBindings)) {
@@ -270,7 +373,7 @@ export class TypeScriptAdapter {
                   isDefault: false,
                   isNamespace: true,
                 });
-                importsByLocalName.set(localName, { sourceModule, importedName: '*' });
+                declare(sourceFile, localName, { root: { kind: 'import', sourceModule, importedName: '*' } });
               } else if (ts.isNamedImports(importClause.namedBindings)) {
                 for (const element of importClause.namedBindings.elements) {
                   const importedName = element.propertyName ? element.propertyName.text : element.name.text;
@@ -281,7 +384,7 @@ export class TypeScriptAdapter {
                     isDefault: false,
                     isNamespace: false,
                   });
-                  importsByLocalName.set(localName, { sourceModule, importedName });
+                  declare(sourceFile, localName, { root: { kind: 'import', sourceModule, importedName } });
                 }
               }
             }
@@ -294,11 +397,17 @@ export class TypeScriptAdapter {
       // Export declarations
       if (ts.isExportDeclaration(node)) {
         const loc = getLocation(node);
-        if (node.exportClause && ts.isNamedExports(node.exportClause)) {
+        const sourceModule =
+          node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier) ? node.moduleSpecifier.text : undefined;
+        if (!node.exportClause) {
+          exports.push({ exportedName: '*', localName: '*', isDefault: false, location: loc, sourceModule });
+        } else if (ts.isNamespaceExport(node.exportClause)) {
+          exports.push({ exportedName: node.exportClause.name.text, localName: '*', isDefault: false, location: loc, sourceModule });
+        } else {
           for (const el of node.exportClause.elements) {
             const localName = el.propertyName ? el.propertyName.text : el.name.text;
             const exportedName = el.name.text;
-            exports.push({ exportedName, localName, isDefault: false, location: loc });
+            exports.push({ exportedName, localName, isDefault: exportedName === 'default', location: loc, sourceModule });
           }
         }
       }
@@ -361,7 +470,7 @@ export class TypeScriptAdapter {
 
         entities.push(entity);
         nodeToEntity.set(node, entity);
-        localSymbols.set(name, { name, kind, entityId, isExported });
+        declare(enclosingScope(node), name, { root: entityRoot(entity), entity });
 
         relationships.push({
           id: `${fileEntity.id}->defines->${entity.id}`,
@@ -385,7 +494,8 @@ export class TypeScriptAdapter {
         for (const decl of node.declarationList.declarations) {
           if (ts.isIdentifier(decl.name) && decl.initializer) {
             const varName = decl.name.text;
-            const init = decl.initializer;
+            // memo(() => ...), forwardRef(() => ...) and useCallback(() => ...) declare the inner function
+            const init = unwrapWrappedFunction(decl.initializer);
 
             if (ts.isArrowFunction(init) || ts.isFunctionExpression(init)) {
               const fnLoc = getLocation(decl);
@@ -425,7 +535,6 @@ export class TypeScriptAdapter {
 
               entities.push(entity);
               nodeToEntity.set(init, entity);
-              localSymbols.set(varName, { name: varName, kind: 'function', entityId, isExported });
 
               relationships.push({
                 id: `${fileEntity.id}->defines->${entity.id}`,
@@ -452,7 +561,10 @@ export class TypeScriptAdapter {
                 isExported,
               };
               entities.push(entity);
-              localSymbols.set(varName, { name: varName, kind: 'variable', entityId, isExported });
+              variableEntities.set(decl, entity);
+              if (isExported) {
+                exports.push({ exportedName: varName, localName: varName, isDefault: false, location: loc });
+              }
             }
           }
         }
@@ -480,7 +592,10 @@ export class TypeScriptAdapter {
 
         entities.push(classEntity);
         nodeToEntity.set(node, classEntity);
-        localSymbols.set(className, { name: className, kind: 'class', entityId, isExported });
+        declare(enclosingScope(node), className, { root: entityRoot(classEntity), entity: classEntity });
+        if (isExported) {
+          exports.push({ exportedName: className, localName: className, isDefault: hasDefaultModifier(node), location: loc });
+        }
 
         relationships.push({
           id: `${fileEntity.id}->defines->${classEntity.id}`,
@@ -498,6 +613,7 @@ export class TypeScriptAdapter {
               const baseName = type.expression.getText(sourceFile);
               if (clause.token === ts.SyntaxKind.ExtendsKeyword) {
                 classEntity.metadata = { ...classEntity.metadata, baseClass: baseName };
+                baseClassNodes.push({ classId: entityId, expression: type.expression });
               }
             }
           }
@@ -505,11 +621,19 @@ export class TypeScriptAdapter {
 
         // Methods inside class
         for (const member of node.members) {
-          if (ts.isMethodDeclaration(member) && member.name) {
+          // Methods, and arrow functions stored in class properties
+          const method = ts.isMethodDeclaration(member)
+            ? member
+            : ts.isPropertyDeclaration(member) &&
+                member.initializer &&
+                (ts.isArrowFunction(member.initializer) || ts.isFunctionExpression(member.initializer))
+              ? member.initializer
+              : null;
+          if (method && member.name) {
             const methodName = member.name.getText(sourceFile);
             const mLoc = getLocation(member);
-            const isAsync = !!(member.modifiers && member.modifiers.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
-            const params = extractParameters(member.parameters);
+            const isAsync = !!(method.modifiers && method.modifiers.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword));
+            const params = extractParameters(method.parameters);
             const mEntityId = `${filePath}#method#${className}.${methodName}#${mLoc.startLine}`;
 
             const methodEntity: TraceEntity = {
@@ -527,13 +651,8 @@ export class TypeScriptAdapter {
             };
 
             entities.push(methodEntity);
-            nodeToEntity.set(member, methodEntity);
-            localSymbols.set(`${className}.${methodName}`, {
-              name: `${className}.${methodName}`,
-              kind: 'method',
-              entityId: mEntityId,
-              isExported,
-            });
+            nodeToEntity.set(method, methodEntity);
+            classMembers.set(mEntityId, { classId: entityId, name: methodName });
 
             relationships.push({
               id: `${classEntity.id}->defines->${methodEntity.id}`,
@@ -548,6 +667,19 @@ export class TypeScriptAdapter {
       }
 
       // Interfaces and Types
+      if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) {
+        const kind = ts.isInterfaceDeclaration(node) ? 'interface' : 'type_alias';
+        const name = node.name.text;
+        const scope = enclosingScope(node);
+        // A value with the same name wins: only values can be called
+        if (!scopes.get(scope)?.has(name)) {
+          const entityId = `${filePath}#${kind}#${name}#${getLocation(node).startLine}`;
+          declare(scope, name, { root: { kind: 'entity', entityId } });
+        }
+        if (hasExportModifier(node)) {
+          exports.push({ exportedName: name, localName: name, isDefault: hasDefaultModifier(node), location: getLocation(node) });
+        }
+      }
       if (ts.isInterfaceDeclaration(node)) {
         const name = node.name.text;
         const loc = getLocation(node);
@@ -598,28 +730,188 @@ export class TypeScriptAdapter {
 
     visitDeclarations(sourceFile);
 
+    // Class that an expression or type annotation refers to, if it is a plain name
+    const classRootOf = (name: ts.Node): SymbolRoot | undefined =>
+      ts.isIdentifier(name) ? lookup(name.text, name)?.root : undefined;
+
+    const instanceRoot = (type?: ts.TypeNode, initializer?: ts.Expression): SymbolRoot | undefined => {
+      const value = initializer && unwrapExpression(initializer);
+      if (value && ts.isNewExpression(value)) {
+        const root = classRootOf(value.expression);
+        if (root) return root;
+      }
+      if (!type) return undefined;
+      const candidates = (ts.isUnionTypeNode(type) ? [...type.types] : [type]).filter(
+        (t) => !(ts.isLiteralTypeNode(t) && t.literal.kind === ts.SyntaxKind.NullKeyword) && t.kind !== ts.SyntaxKind.UndefinedKeyword
+      );
+      const only = candidates.length === 1 ? candidates[0] : undefined;
+      return only && ts.isTypeReferenceNode(only) ? classRootOf(only.typeName) : undefined;
+    };
+
+    // Field types, from annotations, initializers, constructor parameters and assignments
+    const fieldTypes = new Map<ts.ClassLikeDeclaration, Map<string, SymbolRoot>>();
+    const fieldsOf = (cls: ts.ClassLikeDeclaration): Map<string, SymbolRoot> => {
+      let fields = fieldTypes.get(cls);
+      if (fields) return fields;
+      fieldTypes.set(cls, (fields = new Map()));
+      for (const member of cls.members) {
+        if (ts.isPropertyDeclaration(member)) {
+          const root = instanceRoot(member.type, member.initializer);
+          if (root) fields.set(member.name.getText(sourceFile), root);
+        } else if (ts.isConstructorDeclaration(member)) {
+          for (const param of member.parameters) {
+            const root = ts.isParameterPropertyDeclaration(param, member) && instanceRoot(param.type, param.initializer);
+            if (root) fields.set(param.name.getText(sourceFile), root);
+          }
+          for (const statement of member.body?.statements || []) {
+            if (!ts.isExpressionStatement(statement) || !ts.isBinaryExpression(statement.expression)) continue;
+            const { left, operatorToken, right } = statement.expression;
+            if (
+              operatorToken.kind !== ts.SyntaxKind.EqualsToken ||
+              !ts.isPropertyAccessExpression(left) ||
+              left.expression.kind !== ts.SyntaxKind.ThisKeyword ||
+              fields.has(left.name.text)
+            ) continue;
+            const source = ts.isIdentifier(right) ? lookup(right.text, right) : undefined;
+            const root = instanceRoot(source?.type, source ? source.initializer : right);
+            if (root) fields.set(left.name.text, root);
+          }
+        }
+      }
+      return fields;
+    };
+
+    /** Identify what a callee, JSX tag or function value refers to, using lexical scope. */
+    const refFor = (expression: ts.Expression, mode: SymbolRef['mode'], cls: ts.ClassLikeDeclaration | null): SymbolRef | null => {
+      const members: string[] = [];
+      let head = unwrapExpression(expression);
+      while (ts.isPropertyAccessExpression(head)) {
+        members.unshift(head.name.text);
+        head = unwrapExpression(head.expression);
+      }
+
+      if (ts.isNewExpression(head)) {
+        const root = classRootOf(head.expression);
+        return root && members.length > 0 ? { root, member: members[0], label: expression.getText(sourceFile), mode } : null;
+      }
+
+      if (head.kind === ts.SyntaxKind.ThisKeyword || head.kind === ts.SyntaxKind.SuperKeyword) {
+        if (!cls || members.length === 0) return null;
+        const label = ['this', ...members].join('.');
+        if (members.length > 1) {
+          const root = fieldsOf(cls).get(members[0]);
+          return root ? { root, member: members[1], label, mode } : null;
+        }
+        const own = nodeToEntity.get(cls);
+        const root =
+          head.kind === ts.SyntaxKind.ThisKeyword
+            ? own && entityRoot(own)
+            : baseClasses.get(own?.id || '');
+        return root ? { root, member: members[0], label, mode: mode === 'reference' ? mode : 'self' } : null;
+      }
+
+      if (!ts.isIdentifier(head)) return null;
+      const declaration = lookup(head.text, head);
+      if (!declaration) return null;
+      const { root, entity } = declaration;
+      const label =
+        members.length === 0 && root?.kind === 'import' ? root.importedName : [head.text, ...members].join('.');
+
+      if (members.length > 0 && !declaration.isModuleLevel) {
+        const type = instanceRoot(declaration.type, declaration.initializer);
+        if (type) return { root: type, member: members[0], label, mode };
+      }
+      // `list.push()` on a local says nothing about the project, but `callback()` names what it
+      // calls, and module-level variables are shared symbols
+      const isLocalValue = entity?.kind === 'variable' && !declaration.isModuleLevel;
+      if (!root || (isLocalValue && (members.length > 0 || mode !== 'call'))) return null;
+      return { root, member: members[0], label, mode };
+    };
+
+    const baseClasses: FileAnalysisOutput['baseClasses'] = new Map();
+    for (const { classId, expression } of baseClassNodes) {
+      const root = classRootOf(expression);
+      if (root) baseClasses.set(classId, root);
+    }
+    for (const { exported, expression } of defaultInstances) {
+      exported.instanceOf = classRootOf(expression.expression);
+    }
+
+    const moduleScope: FileAnalysisOutput['moduleScope'] = new Map();
+    const instanceTypes: FileAnalysisOutput['instanceTypes'] = new Map();
+    for (const [name, declaration] of scopes.get(sourceFile) || []) {
+      if (declaration.root) moduleScope.set(name, declaration.root);
+      if (declaration.entity?.kind === 'variable') {
+        const type = instanceRoot(declaration.type, declaration.initializer);
+        if (type) instanceTypes.set(declaration.entity.id, type);
+      }
+    }
+
+    const linkedReferences = new Set<string>();
+
+    /** Record a relationship whose target SymbolResolver fills in. */
+    const addRef = (
+      caller: TraceEntity,
+      kind: TraceRelationship['kind'],
+      ref: SymbolRef,
+      node: ts.Node,
+      notes: string
+    ) => {
+      const location = getLocation(node);
+      const target =
+        ref.root.kind === 'import' ? `import:${ref.root.sourceModule}:${ref.label}` : `${ref.root.entityId}:${ref.label}`;
+      const rel: TraceRelationship = {
+        id: `${caller.id}->${kind}->${target}#${location.startLine}:${location.startColumn}`,
+        sourceId: caller.id,
+        targetId:
+          ref.root.kind === 'import' ? `__import__:${ref.root.sourceModule}:${ref.label}` : ref.root.entityId,
+        kind,
+        confidence: 'statically_resolved',
+        location,
+        evidenceSnippet: getSnippet(node, 3),
+        notes,
+      };
+      symbolRefs.set(rel, ref);
+      relationships.push(rel);
+    };
+
+    const addFunctionReference = (caller: TraceEntity, value: ts.Expression) => {
+      const expression = unwrapExpression(value);
+      if (!ts.isIdentifier(expression) && !ts.isPropertyAccessExpression(expression)) return;
+      const ref = refFor(expression, 'reference', currentClass);
+      if (!ref) return;
+      // One edge per caller and function is enough to show the dependency
+      const key = `${caller.id}\0${JSON.stringify(ref.root)}\0${ref.member}`;
+      if (linkedReferences.has(key)) return;
+      linkedReferences.add(key);
+      addRef(caller, 'references', ref, expression, `Passes ${ref.label} as a value`);
+    };
+
     // Pass 2: Detect Calls, DB operations, Environment variables using O(1) scope tracking
     const scopeStack: TraceEntity[] = [fileEntity];
-    let currentClass: TraceEntity | null = null;
+    let currentClass: ts.ClassLikeDeclaration | null = null;
 
     const visitCallsAndReferences = (node: ts.Node) => {
+      if (node.kind < ts.SyntaxKind.FirstNode) return;
+
       let pushedScope = false;
       const prevClass = currentClass;
 
       const entityForNode = nodeToEntity.get(node);
       if (entityForNode) {
-        if (entityForNode.kind === 'class') {
-          currentClass = entityForNode;
-        } else {
-          scopeStack.push(entityForNode);
-          pushedScope = true;
-        }
+        // Constructors and property initializers belong to the class itself
+        scopeStack.push(entityForNode);
+        pushedScope = true;
       }
+      if (ts.isClassLike(node)) currentClass = node;
 
       const caller = scopeStack[scopeStack.length - 1] || fileEntity;
 
-      // Detect DB queries
       if (ts.isCallExpression(node)) {
+        const expr = unwrapExpression(node.expression);
+        const callLoc = getLocation(node);
+        const isRouteRegistration = entityForNode?.kind === 'route';
+
         const dbQuery = detectDbOperation(node);
         if (dbQuery) {
           entities.push(dbQuery);
@@ -634,135 +926,36 @@ export class TypeScriptAdapter {
             notes: `Database operation: ${dbQuery.name}`,
           });
         }
-      }
 
-      // Detect function calls
-      if (ts.isCallExpression(node)) {
-        const expr = node.expression;
-        const callLoc = getLocation(node);
-        const callSnippet = getSnippet(node, 3);
-
-        // Link route handlers passed as arguments to router methods
-        if (caller.kind === 'route') {
+        if (isRouteRegistration) {
+          // Link route handlers passed as arguments to router methods
           for (const arg of node.arguments.slice(1)) {
-            if (ts.isIdentifier(arg)) {
-              const handlerName = arg.text;
-              const imp = importsByLocalName.get(handlerName);
-              if (imp) {
-                relationships.push({
-                  id: `${caller.id}->routes_to->import:${imp.sourceModule}:${imp.importedName}#${callLoc.startLine}`,
-                  sourceId: caller.id,
-                  targetId: `__import__:${imp.sourceModule}:${imp.importedName || handlerName}`,
-                  kind: 'routes_to',
-                  confidence: 'statically_resolved',
-                  location: callLoc,
-                  notes: `Route ${caller.name} executes handler ${handlerName} from ${imp.sourceModule}`,
-                });
-              } else {
-                const local = localSymbols.get(handlerName);
-                if (local) {
-                  relationships.push({
-                    id: `${caller.id}->routes_to->${local.entityId}#${callLoc.startLine}`,
-                    sourceId: caller.id,
-                    targetId: local.entityId,
-                    kind: 'routes_to',
-                    confidence: 'statically_resolved',
-                    location: callLoc,
-                    notes: `Route ${caller.name} executes local handler ${handlerName}`,
-                  });
-                }
-              }
-            }
+            // 'call', not 'reference': a mounted router is an object, not a function
+            const ref = refFor(arg, 'call', currentClass);
+            if (ref) addRef(caller, 'routes_to', ref, arg, `Route ${caller.name} executes handler ${ref.label}`);
           }
-        }
+        } else {
+          for (const arg of node.arguments) addFunctionReference(caller, arg);
 
-        // Case A: Direct call to an identifier e.g. hashPassword(pass), validate(data)
-        if (ts.isIdentifier(expr)) {
-          const calleeName = expr.text;
-          const local = localSymbols.get(calleeName);
-
-          if (local) {
-            relationships.push({
-              id: `${caller.id}->calls->${local.entityId}#${callLoc.startLine}:${callLoc.startColumn}`,
-              sourceId: caller.id,
-              targetId: local.entityId,
-              kind: 'calls',
-              confidence: 'statically_resolved',
-              location: callLoc,
-              evidenceSnippet: callSnippet,
-              notes: `Direct local call to ${calleeName}`,
-            });
-          } else {
-            // Check if imported from another module via O(1) map
-            const imp = importsByLocalName.get(calleeName);
-
-            if (imp) {
-              relationships.push({
-                id: `${caller.id}->calls->import:${imp.sourceModule}:${imp.importedName}#${callLoc.startLine}:${callLoc.startColumn}`,
-                sourceId: caller.id,
-                targetId: `__import__:${imp.sourceModule}:${imp.importedName || calleeName}`,
-                kind: 'calls',
-                confidence: 'statically_resolved',
-                location: callLoc,
-                evidenceSnippet: callSnippet,
-                notes: `Call to imported function ${calleeName} from ${imp.sourceModule}`,
-              });
-            } else if (!['console', 'setTimeout', 'setInterval', 'require', 'parseInt', 'parseFloat', 'String', 'Number', 'Boolean', 'Promise', 'Array', 'Object', 'Error'].includes(calleeName)) {
+          const ref = refFor(expr, 'call', currentClass);
+          if (ref) {
+            addRef(caller, 'calls', ref, node, `Call to ${ref.label}`);
+          } else if (ts.isIdentifier(expr)) {
+            if (!['setTimeout', 'setInterval', 'require', 'parseInt', 'parseFloat', 'String', 'Number', 'Boolean', 'Promise', 'Array', 'Object', 'Error'].includes(expr.text)) {
               unresolvedCalls.push({
-                name: calleeName,
+                name: expr.text,
                 location: callLoc,
-                reason: `Function '${calleeName}' is neither locally declared nor imported statically in this module.`,
+                reason: `Function '${expr.text}' is neither locally declared nor imported statically in this module.`,
               });
             }
-          }
-        }
-        // Case B: Method call e.g. orderService.createOrder(payload)
-        else if (ts.isPropertyAccessExpression(expr)) {
-          const methodName = expr.name.text;
-          const objExpr = expr.expression;
-          const objName = objExpr.getText(sourceFile);
+          } else if (ts.isPropertyAccessExpression(expr) && !dbQuery) {
+            const methodName = expr.name.text;
+            const owner = unwrapExpression(expr.expression);
+            const objName = owner.getText(sourceFile);
+            const isGlobal = ts.isIdentifier(owner) && GLOBAL_OBJECTS.has(owner.text) && !lookup(owner.text, owner);
+            const isOwnMember = owner.kind === ts.SyntaxKind.ThisKeyword || owner.kind === ts.SyntaxKind.SuperKeyword;
 
-          const imp = importsByLocalName.get(objName);
-
-          if (imp) {
-            relationships.push({
-              id: `${caller.id}->calls->import:${imp.sourceModule}:${objName}.${methodName}#${callLoc.startLine}:${callLoc.startColumn}`,
-              sourceId: caller.id,
-              targetId: `__import__:${imp.sourceModule}:${objName}.${methodName}`,
-              kind: 'calls',
-              confidence: 'statically_resolved',
-              location: callLoc,
-              evidenceSnippet: callSnippet,
-              notes: `Method call on imported object ${objName}.${methodName}`,
-            });
-          } else {
-            const localClassMethod = localSymbols.get(`${objName}.${methodName}`);
-            if (localClassMethod) {
-              relationships.push({
-                id: `${caller.id}->calls->${localClassMethod.entityId}#${callLoc.startLine}:${callLoc.startColumn}`,
-                sourceId: caller.id,
-                targetId: localClassMethod.entityId,
-                kind: 'calls',
-                confidence: 'statically_resolved',
-                location: callLoc,
-                evidenceSnippet: callSnippet,
-                notes: `Local method call ${objName}.${methodName}`,
-              });
-            } else if (objName === 'this' && currentClass) {
-              const targetMethod = localSymbols.get(`${currentClass.name}.${methodName}`);
-              if (targetMethod) {
-                relationships.push({
-                  id: `${caller.id}->calls->${targetMethod.entityId}#${callLoc.startLine}:${callLoc.startColumn}`,
-                  sourceId: caller.id,
-                  targetId: targetMethod.entityId,
-                  kind: 'calls',
-                  confidence: 'statically_resolved',
-                  location: callLoc,
-                  evidenceSnippet: callSnippet,
-                  notes: `Call to this.${methodName}`,
-                });
-              }
-            } else if (!['log', 'error', 'warn', 'info', 'map', 'filter', 'forEach', 'reduce', 'push', 'slice', 'join', 'split', 'trim', 'then', 'catch', 'json', 'status', 'send'].includes(methodName)) {
+            if (!isGlobal && !isOwnMember && !['log', 'error', 'warn', 'info', 'map', 'filter', 'forEach', 'reduce', 'push', 'slice', 'join', 'split', 'trim', 'then', 'catch', 'json', 'status', 'send'].includes(methodName)) {
               relationships.push({
                 id: `${caller.id}->calls->inferred:${objName}.${methodName}#${callLoc.startLine}:${callLoc.startColumn}`,
                 sourceId: caller.id,
@@ -770,14 +963,15 @@ export class TypeScriptAdapter {
                 kind: 'calls',
                 confidence: 'inferred',
                 location: callLoc,
-                evidenceSnippet: callSnippet,
+                evidenceSnippet: getSnippet(node, 3),
                 notes: `Inferred method call ${objName}.${methodName}`,
               });
             }
           }
         }
-        // Case C: Dynamic or Computed Call e.g. handlers[action]() or (cond ? fnA : fnB)()
-        else if (ts.isElementAccessExpression(expr)) {
+
+        // Dynamic or computed call e.g. handlers[action]()
+        if (ts.isElementAccessExpression(expr)) {
           unresolvedCalls.push({
             name: expr.getText(sourceFile),
             location: callLoc,
@@ -791,6 +985,39 @@ export class TypeScriptAdapter {
             construct: 'computed_call',
           });
         }
+      }
+
+      // new Service(...)
+      if (ts.isNewExpression(node)) {
+        const ref = refFor(node.expression, 'call', currentClass);
+        if (ref) addRef(caller, 'calls', ref, node, `Instantiates ${ref.label}`);
+        for (const arg of node.arguments || []) addFunctionReference(caller, arg);
+      }
+
+      // <Component /> and <Namespace.Component />
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tag = node.tagName;
+        const isIntrinsic = ts.isIdentifier(tag) && /^[a-z]/.test(tag.text);
+        const ref = isIntrinsic || ts.isJsxNamespacedName(tag) ? null : refFor(tag, 'jsx', currentClass);
+        if (ref) addRef(caller, 'calls', ref, node, `Renders <${tag.getText(sourceFile)}>`);
+      }
+
+      // Functions handed over as values: onClick={save}, { onSave: save }, [save]
+      if (ts.isJsxExpression(node) && node.expression) {
+        addFunctionReference(caller, node.expression);
+      } else if (ts.isPropertyAssignment(node)) {
+        addFunctionReference(caller, node.initializer);
+      } else if (ts.isShorthandPropertyAssignment(node)) {
+        addFunctionReference(caller, node.name);
+      } else if (ts.isArrayLiteralExpression(node)) {
+        for (const element of node.elements) addFunctionReference(caller, element);
+      }
+
+      // class A extends B
+      if (ts.isClassDeclaration(node) && entityForNode) {
+        const base = node.heritageClauses?.find((c) => c.token === ts.SyntaxKind.ExtendsKeyword)?.types[0];
+        const ref = base && refFor(base.expression, 'reference', null);
+        if (ref) addRef(entityForNode, 'inherits', ref, base, `Extends ${ref.label}`);
       }
 
       // Detect environment variables: process.env.XYZ
@@ -845,6 +1072,11 @@ export class TypeScriptAdapter {
       exports,
       warnings,
       unresolvedCalls,
+      moduleScope,
+      instanceTypes,
+      baseClasses,
+      classMembers,
+      symbolRefs,
     };
   }
 
@@ -856,6 +1088,63 @@ export class TypeScriptAdapter {
     if (ext.endsWith('.js') || ext.endsWith('.mjs') || ext.endsWith('.cjs')) return ts.ScriptKind.JS;
     return ts.ScriptKind.Unknown;
   }
+}
+
+/** Strip syntax that does not change which value an expression refers to. */
+function unwrapExpression(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isAwaitExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+/** The function inside memo(...), forwardRef(...) or useCallback(...), or the expression unchanged. */
+function unwrapWrappedFunction(expression: ts.Expression): ts.Expression {
+  const call = unwrapExpression(expression);
+  if (!ts.isCallExpression(call) || call.arguments.length === 0) return expression;
+  const callee = ts.isPropertyAccessExpression(call.expression) ? call.expression.name : call.expression;
+  if (!ts.isIdentifier(callee) || !['memo', 'forwardRef', 'useCallback'].includes(callee.text)) return expression;
+  const inner = unwrapWrappedFunction(call.arguments[0]);
+  return ts.isArrowFunction(inner) || ts.isFunctionExpression(inner) ? inner : expression;
+}
+
+/** Nearest node that introduces a scope for a declaration. */
+function enclosingScope(declaration: ts.Node): ts.Node {
+  const isVar =
+    ts.isVariableDeclaration(declaration) &&
+    ts.isVariableDeclarationList(declaration.parent) &&
+    !(declaration.parent.flags & ts.NodeFlags.BlockScoped);
+  let node = declaration.parent;
+  while (!ts.isSourceFile(node)) {
+    if (ts.isFunctionLike(node) || ts.isModuleBlock(node)) return node;
+    if (
+      !isVar &&
+      (ts.isBlock(node) ||
+        ts.isCaseBlock(node) ||
+        ts.isCatchClause(node) ||
+        ts.isForStatement(node) ||
+        ts.isForInStatement(node) ||
+        ts.isForOfStatement(node))
+    ) {
+      return node;
+    }
+    node = node.parent;
+  }
+  return node;
+}
+
+function bindingNames(pattern: ts.BindingPattern): string[] {
+  return pattern.elements.flatMap((element) => {
+    if (ts.isOmittedExpression(element)) return [];
+    return ts.isIdentifier(element.name) ? [element.name.text] : bindingNames(element.name);
+  });
 }
 
 function hasExportModifier(node: ts.Node): boolean {
