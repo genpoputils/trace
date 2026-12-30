@@ -2,7 +2,7 @@ import { ProjectAnalysis } from '../types/trace';
 import { CodebaseAnalyzer } from '../analyzer/codebase-analyzer';
 import { SAMPLE_ECOMMERCE_API } from '../fixtures/sample-codebases';
 
-export const CURRENT_ANALYZER_VERSION = 'trace-v1.0.0';
+export const CURRENT_ANALYZER_VERSION = 'trace-v1.1.0';
 export const STORAGE_SCHEMA_VERSION = 1;
 const DB_NAME = 'trace_codebase_db';
 const STORE_PROJECTS = 'projects';

@@ -134,28 +134,65 @@ export interface ExecutionPath {
   limitations: string[];
 }
 
+export * from '../impact/impact-types';
+
 export interface ImpactItem {
   entityId: string;
   name: string;
   kind: EntityKind;
   filePath: string;
-  impactType: 'direct_caller' | 'transitive_caller' | 'dependent_module' | 'affected_route' | 'affected_test' | 'affected_db';
+  impactType:
+    | 'direct_caller'
+    | 'transitive_caller'
+    | 'dependent_module'
+    | 'affected_route'
+    | 'affected_test'
+    | 'affected_db'
+    | 'possible_inferred'
+    | 'downstream_dependency';
   distance: number;
   pathEvidence: string[]; // e.g. ["A calls B", "B calls C"]
   severity: 'low' | 'medium' | 'high' | 'critical';
+  confidence?: ConfidenceLevel;
+  location?: SourceLocation;
+  relationshipKind?: RelationshipKind;
+  explanation?: string;
+  detailedPath?: import('../impact/impact-types').ImpactPathStep[];
+  alternativePaths?: import('../impact/impact-types').ImpactPathStep[][];
 }
 
 export interface ImpactReport {
   targetEntityId: string;
   targetName: string;
   targetKind: EntityKind;
+  targetMode: import('../impact/impact-types').ImpactTargetMode;
+  targetFilePath: string;
+  targetLine?: number;
+  isExported: boolean;
+
   blastRadiusScore: number; // 0 to 100
   overallSeverity: 'low' | 'medium' | 'high' | 'critical';
+  scoreBreakdown: import('../impact/impact-types').ImpactScoreBreakdown;
+
   directImpacts: ImpactItem[];
   transitiveImpacts: ImpactItem[];
   affectedRoutes: ImpactItem[];
   affectedTests: ImpactItem[];
   affectedDbQueries: ImpactItem[];
+
+  possibleImpacts: ImpactItem[];
+  downstreamDependencies: ImpactItem[];
+  testCoverageStatus: import('../impact/impact-types').TestCoverageStatus;
+  testCoverageExplanation: string;
+  verificationPlan: import('../impact/impact-types').VerificationPlanItem[];
+
+  completeness: 'complete' | 'partial' | 'limited';
+  limitations: string[];
+  truncated: boolean;
+  truncationReason?: string;
+  maxDepthReached: boolean;
+
+  analyzedRevision?: string;
   summary: string;
 }
 

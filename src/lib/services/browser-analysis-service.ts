@@ -1264,21 +1264,38 @@ export class BrowserAnalysisService {
   }
 
   /**
-   * Change Impact Blast Radius with in-memory caching
+   * Change Impact Blast Radius with revision-aware, bounded in-memory caching
    */
-  public async analyzeImpact(projectId: string, entityId: string): Promise<ImpactReport> {
-    const cacheKey = `${projectId}:${entityId}`;
-    if (this.impactCache.has(cacheKey)) {
-      return this.impactCache.get(cacheKey)!;
-    }
-
+  public async analyzeImpact(
+    projectId: string,
+    targetId: string,
+    options: import('../impact/impact-types').ImpactAnalysisOptions = {}
+  ): Promise<ImpactReport> {
     const project = await this.getProject(projectId);
     if (!project) {
       throw new Error(`Project '${projectId}' not found in local store.`);
     }
 
+    const revision = project.gitMetadata?.commitSha || project.analyzedAt || 'init';
+    const mode = options.targetMode || 'entity';
+    const cacheKey = `${projectId}:${revision}:${mode}:${targetId}:${options.maxDepth || 6}:${options.maxResults || 250}:${options.includeInferred !== false}`;
+
+    if (this.impactCache.has(cacheKey)) {
+      return this.impactCache.get(cacheKey)!;
+    }
+
     const service = new ImpactAnalysisService(project);
-    const impact = service.analyzeImpact(entityId);
+    const impact =
+      mode === 'file'
+        ? service.analyzeFileImpact(targetId, options)
+        : service.analyzeImpact(targetId, options);
+
+    // Bounded cache maintenance (keep up to 100 entries)
+    if (this.impactCache.size >= 100) {
+      const firstKey = this.impactCache.keys().next().value;
+      if (firstKey) this.impactCache.delete(firstKey);
+    }
+
     this.impactCache.set(cacheKey, impact);
     return impact;
   }
